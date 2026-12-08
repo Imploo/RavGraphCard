@@ -8,7 +8,8 @@
  *   - attribute series: a list in a state attribute (price / solar forecast), re-read when the state changes.
  * Short windows scroll smoothly every frame; long windows only redraw when needed.
  * Drag (or swipe horizontally / shift+wheel) to browse back in time; reaching the end resumes live.
- * Pinch (touch or trackpad) or ctrl+wheel zooms the time axis. "Live ▶" resets position and zoom.
+ * Pinch (touch or trackpad) or ctrl+wheel zooms the time axis. "Live ▶" jumps back to now and follows it
+ * (zoom kept); "↺" restores the configured window width.
  *
  * After editing this file: bump ?v=N on its dashboard resource (/local is cached for 31 days).
  *
@@ -22,7 +23,7 @@
  * align: day                    # start the window at today 00:00 (e.g. window: 48h = today + tomorrow)
  * legend: true                  # legend row under the graph (series with a name; legend: false to skip one)
  * max_window: 3h               # how far you can zoom out (pinch / ctrl+wheel). Default 30d
- * smooth: true                  # redraw every frame; default true for windows ≤ 1h
+ * smooth: true                  # redraw every frame while live; default: when the visible width (also zoomed) is ≤ 1h
  * transition: 1                 # s, ease from old to new value (curve: step). Default 1
  * line_width: 0                 # default line width for all series (0 = fill only)
  * unit: W                       # default unit for tooltip and header
@@ -197,7 +198,8 @@ class RavGraphCard extends HTMLElement {
     this._alignDay = c.align === "day";
     this._maxWinMs = c.max_window ? parseDuration(c.max_window) : MAX_BACK_MS;
     this._viewWin = null; // zoomed width; null = the configured window
-    this._smooth = c.smooth ?? (!win.today && win.ms <= 3600000);
+    // Explicit smooth: true/false wins; by default it depends on the visible width (see the draw loop).
+    this._smooth = c.smooth;
     this._hasRight = c.series.some((s) => s.y_axis === "right");
     this._yZero = c.y_zero ?? c.series.some((s) => s.fill && s.y_axis !== "right");
     this._yZeroRight = c.y_right_zero ?? true;
@@ -266,13 +268,16 @@ class RavGraphCard extends HTMLElement {
         .legend { display: flex; flex-wrap: wrap; gap: 4px 16px; margin: 6px 0 0 46px; font-size: 12px; color: var(--secondary-text-color); }
         .legend span { display: inline-flex; align-items: center; gap: 6px; }
         .legend i { display: inline-block; width: 16px; height: 10px; border-radius: 2px; box-sizing: border-box; }
-        .live { position: absolute; top: 8px; right: 12px; display: none; border: none; border-radius: 12px; padding: 3px 10px;
-          font: inherit; font-size: 12px; cursor: pointer; background: var(--primary-color); color: var(--text-primary-color, #fff); }
+        .controls { position: absolute; top: 8px; right: 12px; display: flex; gap: 6px; }
+        .controls button { display: none; align-items: center; justify-content: center; border: none; border-radius: 12px;
+          height: 22px; padding: 0 10px; font: inherit; font-size: 12px; cursor: pointer;
+          background: var(--primary-color); color: var(--text-primary-color, #fff); }
+        .controls .unzoom { padding: 0 6px; font-size: 15px; line-height: 1; }
       </style>
       <ha-card>
         ${c.title ? `<div class="title"></div>` : ""}
         ${c.header.length ? `<div class="header"></div>` : ""}
-        <div class="graph"><canvas></canvas><button class="live">Live ▶</button></div>
+        <div class="graph"><canvas></canvas><div class="controls"><button class="unzoom" title="Zoom herstellen">↺</button><button class="live" title="Naar nu">Live ▶</button></div></div>
         ${c.legend ? `<div class="legend"></div>` : ""}
       </ha-card>`;
     const legend = this.shadowRoot.querySelector(".legend");
@@ -307,9 +312,16 @@ class RavGraphCard extends HTMLElement {
     });
     this._canvas = this.shadowRoot.querySelector("canvas");
     this._liveBtn = this.shadowRoot.querySelector(".live");
+    this._unzoomBtn = this.shadowRoot.querySelector(".unzoom");
+    // Live: back to now and follow it again; the zoom stays as it is.
     this._liveBtn.addEventListener("click", () => {
       this._anchor = null;
+      this._dirty = true;
+    });
+    // Undo zoom: back to the configured window width, keeping the right edge.
+    this._unzoomBtn.addEventListener("click", () => {
       this._viewWin = null;
+      if (this._anchor !== null && this._anchor >= this._liveRange(Date.now())[1]) this._anchor = null;
       this._dirty = true;
     });
     const cv = this._canvas;
@@ -729,7 +741,10 @@ class RavGraphCard extends HTMLElement {
       const now = Date.now();
       const live = this._anchor === null;
       const due = live && now - this._lastDraw >= (this._idleMs || 1000);
-      if ((live && this._smooth && !this._viewWin) || this._dirty || this._yMoving || due) {
+      // Scroll every frame while following now and the visible width is at most an hour (zoomed or not).
+      const width = this._viewWin ?? this._curWin ?? this._winMs;
+      const smooth = this._smooth ?? (!this._today && !this._alignDay && width <= 3600000);
+      if ((live && smooth) || this._dirty || this._yMoving || due) {
         this._dirty = false;
         this._lastDraw = now;
         this._draw(now);
@@ -814,9 +829,15 @@ class RavGraphCard extends HTMLElement {
     this._idleMs = Math.max(1000, Math.min(60000, (win / pw) * 0.5));
 
     const live = this._anchor === null && !this._viewWin;
-    if (this._liveShown !== !live) {
-      this._liveShown = !live;
-      this._liveBtn.style.display = live ? "none" : "block";
+    const showLive = this._anchor !== null;
+    const showUnzoom = !!this._viewWin;
+    if (this._liveShown !== showLive) {
+      this._liveShown = showLive;
+      this._liveBtn.style.display = showLive ? "flex" : "none";
+    }
+    if (this._unzoomShown !== showUnzoom) {
+      this._unzoomShown = showUnzoom;
+      this._unzoomBtn.style.display = showUnzoom ? "flex" : "none";
     }
     // Older history only when needed: while browsing (with half a window margin) or if the window starts before the data.
     const margin = !live ? win * 0.5 : 0;
