@@ -1277,7 +1277,7 @@ if (!customElements.get("rav-graph-card")) {
   window.customCards = window.customCards || [];
   window.customCards.push({
     type: "rav-graph-card",
-    name: "RAV graph card",
+    name: "Rav graph card",
     description: "Lichte tijdgrafiek: vloeiend live meeschuiven, terugscrollen, vlakken en lijnen",
   });
 }

@@ -1,4 +1,4 @@
-# RAV Graph Card
+# Rav Graph Card
 
 A lightweight time graph card for [Home Assistant](https://www.home-assistant.io/), drawn on a canvas.
 No chart library: plain canvas 2D, `requestAnimationFrame` and Home Assistant's own websocket API (~50 KB, no dependencies).
@@ -22,7 +22,7 @@ No chart library: plain canvas 2D, `requestAnimationFrame` and Home Assistant's 
 ### Marketplace / HACS (custom repository)
 
 1. Add `https://github.com/Imploo/RavGraphCard` as a custom repository, category **Dashboard**.
-2. Install **RAV Graph Card** and refresh the browser.
+2. Install **Rav Graph Card** and refresh the browser.
 
 ### Manual
 
