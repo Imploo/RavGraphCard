@@ -6,6 +6,7 @@ No chart library: plain canvas 2D, `requestAnimationFrame` and Home Assistant's 
 ## Features
 
 - **Smooth live scrolling**: short windows move every frame; a new value eases in instead of jumping.
+- **Read values**: hover with the mouse, or long press on touch: the graph freezes and you can slide along it until you let go.
 - **Browse and zoom**: drag or swipe to go back in time, pinch (touch/trackpad) or ctrl+wheel to zoom the time axis. Reaching the end resumes live. **Live ▶** jumps back to now and follows it again (zoom kept); **↺** restores the default zoom.
 - **Data from the data provider**, no resampling in the card:
   - entity state history, then live updates through `hass`;

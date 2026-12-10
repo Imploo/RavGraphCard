@@ -8,6 +8,8 @@
  *   - attribute series: a list in a state attribute (price / solar forecast), re-read when the state changes.
  * Short windows scroll smoothly every frame; long windows only redraw when needed.
  * Drag (or swipe horizontally / shift+wheel) to browse back in time; reaching the end resumes live.
+ * Hover (mouse) or long press (touch) shows the values at that moment; a long press also freezes the graph
+ * and lets you slide along it until you let go.
  * Pinch (touch or trackpad) or ctrl+wheel zooms the time axis. "Live ▶" jumps back to now and follows it
  * (zoom kept); "↺" restores the configured window width.
  *
@@ -120,6 +122,13 @@ const ABS_IN_TOOLTIP = new Set(["negate", "negative", "abs"]);
 const CURVES = new Set(["step", "linear", "smooth"]);
 const X_STEPS_MIN = [1, 2, 5, 10, 15, 30, 60, 120, 180, 240, 360, 720, 1440, 2880, 4320, 10080];
 const MAX_BACK_MS = 30 * 86400000;
+// Panning only starts after a clearly horizontal movement, so scrolling the dashboard
+// past a graph never takes it out of live mode by accident.
+const PAN_START_DRAG_PX = 15; // finger / mouse
+const PAN_START_WHEEL_PX = 40; // trackpad swipe, summed over one gesture
+// Touch has no hover: a long press freezes the graph and shows the values under the finger.
+const LONG_PRESS_MS = 400;
+const LONG_PRESS_SLOP_PX = 8;
 
 const num = (s) => {
   const v = parseFloat(s);
@@ -263,7 +272,8 @@ class RavGraphCard extends HTMLElement {
         .hv { font-size: 22px; font-weight: 700; line-height: 1.2; font-variant-numeric: tabular-nums; }
         .hl { font-size: 11px; color: var(--secondary-text-color); }
         .graph { position: relative; }
-        canvas { display: block; width: 100%; height: ${graphH}px; touch-action: pan-y; cursor: grab; user-select: none; }
+        canvas { display: block; width: 100%; height: ${graphH}px; touch-action: pan-y; cursor: grab; user-select: none;
+          -webkit-user-select: none; -webkit-touch-callout: none; }
         canvas.drag { cursor: grabbing; }
         .legend { display: flex; flex-wrap: wrap; gap: 4px 16px; margin: 6px 0 0 46px; font-size: 12px; color: var(--secondary-text-color); }
         .legend span { display: inline-flex; align-items: center; gap: 6px; }
@@ -362,20 +372,46 @@ class RavGraphCard extends HTMLElement {
       if (e.pointerType === "mouse" && e.button !== 0) return;
       pointers.set(e.pointerId, e.clientX);
       if (pointers.size === 2) {
-        // Second finger: switch from dragging to pinching.
+        // Second finger: switch from dragging (or a pending long press) to pinching.
+        clearTimeout(this._pressTimer);
         for (const id of pointers.keys()) cv.setPointerCapture?.(id);
         this._pinch = pinchDist();
         this._drag = null;
         this._hoverX = null;
         this._dirty = true;
       } else if (pointers.size === 1) {
-        this._drag = { x: e.clientX, id: e.pointerId, moved: false };
+        this._drag = { x: e.clientX, x0: e.clientX, y0: e.clientY, id: e.pointerId, moved: false };
+        if (e.pointerType !== "mouse") {
+          clearTimeout(this._pressTimer);
+          this._pressTimer = setTimeout(() => {
+            const d = this._drag;
+            if (!d || d.moved || d.id !== e.pointerId || pointers.size !== 1) return;
+            // Long press: freeze the view where it is and read values under the finger.
+            const v = view();
+            this._inspect = true;
+            this._freeze = v.tEnd;
+            this._drag = null;
+            this._hoverX = (pointers.get(e.pointerId) ?? d.x0) - cv.getBoundingClientRect().left;
+            this._dirty = true;
+            cv.setPointerCapture?.(e.pointerId);
+            navigator.vibrate?.(10);
+          }, LONG_PRESS_MS);
+        }
       }
     });
+    // While inspecting, keep the page from scrolling under the finger.
+    cv.addEventListener("touchmove", (e) => this._inspect && e.cancelable && e.preventDefault(), { passive: false });
+    cv.addEventListener("contextmenu", (e) => this._inspect && e.preventDefault());
     cv.addEventListener("pointermove", (e) => {
       const r = cv.getBoundingClientRect();
       if (pointers.has(e.pointerId)) pointers.set(e.pointerId, e.clientX);
       this._dirty = true;
+      if (this._inspect) {
+        this._hoverX = e.clientX - r.left;
+        return;
+      }
+      const d0 = this._drag;
+      if (d0 && Math.hypot(e.clientX - d0.x0, e.clientY - d0.y0) > LONG_PRESS_SLOP_PX) clearTimeout(this._pressTimer);
       if (this._pinch && pointers.size >= 2) {
         const p = pinchDist();
         zoom(this._pinch.d / p.d, p.mid);
@@ -384,13 +420,20 @@ class RavGraphCard extends HTMLElement {
       }
       const d = this._drag;
       if (d && d.id === e.pointerId) {
-        const dx = e.clientX - d.x;
-        if (!d.moved && Math.abs(dx) > 3) {
-          d.moved = true;
-          cv.setPointerCapture?.(e.pointerId);
-          cv.classList.add("drag");
+        if (!d.moved) {
+          const ax = Math.abs(e.clientX - d.x0);
+          const ay = Math.abs(e.clientY - d.y0);
+          if (ay > 10 && ay > ax) {
+            this._drag = null; // vertical intent: leave it to the page
+          } else if (ax > PAN_START_DRAG_PX && ax > 2 * ay) {
+            d.moved = true;
+            d.x = e.clientX; // start from here, no jump by the threshold distance
+            cv.setPointerCapture?.(e.pointerId);
+            cv.classList.add("drag");
+          }
         }
         if (d.moved) {
+          const dx = e.clientX - d.x;
           pan(dx);
           d.x = e.clientX;
           this._hoverX = null;
@@ -400,6 +443,14 @@ class RavGraphCard extends HTMLElement {
       this._hoverX = e.clientX - r.left;
     });
     const release = (e) => {
+      clearTimeout(this._pressTimer);
+      if (this._inspect) {
+        // End of a long press: hide the values and let the graph move on.
+        this._inspect = false;
+        this._freeze = null;
+        this._hoverX = null;
+        this._dirty = true;
+      }
       pointers.delete(e.pointerId);
       if (pointers.size < 2) this._pinch = null;
       if (pointers.size === 0) {
@@ -427,10 +478,26 @@ class RavGraphCard extends HTMLElement {
           return;
         }
         // Horizontal trackpad swipe or shift+wheel pans; plain vertical wheel scrolls the page.
-        const dx = e.shiftKey && !e.deltaX ? e.deltaY : e.deltaX;
-        if (!dx || Math.abs(dx) < Math.abs(e.shiftKey ? 0 : e.deltaY)) return;
+        // A gesture only starts panning once it has moved clearly sideways (summed over the gesture).
+        const unit = e.deltaMode === 1 ? 16 : 1;
+        const dx = (e.shiftKey && !e.deltaX ? e.deltaY : e.deltaX) * unit;
+        const dy = (e.shiftKey ? 0 : e.deltaY) * unit;
+        const t = performance.now();
+        let g = this._wheelGesture;
+        if (!g || t - g.t > 250) g = this._wheelGesture = { dx: 0, dy: 0, active: false };
+        g.t = t;
+        g.dx += dx;
+        g.dy += dy;
+        if (!g.active) {
+          if (Math.abs(g.dx) > PAN_START_WHEEL_PX && Math.abs(g.dx) > 2 * Math.abs(g.dy)) g.active = true;
+          else {
+            if (Math.abs(dx) > Math.abs(dy)) e.preventDefault(); // no browser back-swipe, no pan yet
+            return;
+          }
+        }
+        if (!dx) return;
         e.preventDefault();
-        pan(-dx * (e.deltaMode === 1 ? 16 : 1));
+        pan(-dx);
       },
       { passive: false }
     );
@@ -817,7 +884,7 @@ class RavGraphCard extends HTMLElement {
     const c = this._config;
     const [liveStart, liveEnd] = this._liveRange(now);
     const win = this._viewWin ?? liveEnd - liveStart;
-    const tEnd = this._anchor ?? liveEnd;
+    const tEnd = this._anchor ?? this._freeze ?? liveEnd;
     const t0 = tEnd - win;
     const titled = c.y_title || c.y_right_title;
     const pad = { l: 46, r: this._hasRight ? 46 : 6, t: titled ? 18 : 6, b: win >= 6 * 3600000 ? 32 : 20 };
