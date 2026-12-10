@@ -24,7 +24,12 @@
  * offset: 48h                   # shift the live window into the future: 72h + offset 48h = -24h … +48h
  * align: day                    # start the window at today 00:00 (e.g. window: 48h = today + tomorrow)
  * legend: true                  # legend row under the graph (series with a name; legend: false to skip one)
- * max_window: 3h               # how far you can zoom out (pinch / ctrl+wheel). Default 30d
+ * max_window: 3h               # how far you can zoom out (pinch / ctrl+wheel). Default 30d (or the window, if longer)
+ * max_back: 400d               # how far you can browse back from now. Default 30d
+ * bucket: day                   # values are per day | week | month: the tooltip shows that period
+ *                               # instead of the time under the cursor (default: time, plus date
+ *                               # for windows over a day)
+ * # When ticks would be more than a day apart, they follow the calendar: days, Mondays or months.
  * smooth: true                  # redraw every frame while live; default: when the visible width (also zoomed) is ≤ 1h
  * transition: 1                 # s, ease from old to new value (curve: step). Default 1
  * line_width: 0                 # default line width for all series (0 = fill only)
@@ -130,6 +135,53 @@ const PAN_START_WHEEL_PX = 40; // trackpad swipe, summed over one gesture
 const LONG_PRESS_MS = 400;
 const LONG_PRESS_SLOP_PX = 8;
 
+const DAY_MS = 86400000;
+
+// Ticks every stepMin minutes, aligned to local time; midnight also gets the date underneath.
+const clockTicks = (t0, tEnd, stepMin, lang) => {
+  const step = stepMin * 60000;
+  const tzOff = new Date(t0).getTimezoneOffset() * 60000;
+  const out = [];
+  for (let t = Math.ceil((t0 - tzOff) / step) * step + tzOff; t <= tEnd; t += step) {
+    const d = new Date(t);
+    const midnight = d.getHours() === 0 && d.getMinutes() === 0;
+    out.push({
+      t,
+      label: `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`,
+      sub: midnight ? d.toLocaleDateString(lang, { weekday: "short", day: "numeric", month: "short" }) : null,
+    });
+  }
+  return out;
+};
+
+// Ticks on local calendar boundaries: every 1 or 2 days, every Monday (or other Monday), or every 1-12 months.
+const calendarTicks = (t0, tEnd, win, maxLabels, lang) => {
+  const fits = (ms) => win / ms <= maxLabels;
+  const out = [];
+  const d = new Date(t0);
+  d.setHours(0, 0, 0, 0);
+  const dayStep = [1, 2, 7, 14].find((n) => fits(n * DAY_MS));
+  if (dayStep) {
+    // Keep ticks on the same days while browsing: Mondays for weeks, even epoch days for 2 days.
+    const epochDay = (x) => Math.round((x.getTime() - x.getTimezoneOffset() * 60000) / DAY_MS);
+    if (dayStep >= 7) d.setDate(d.getDate() - ((d.getDay() + 6) % 7));
+    if (dayStep === 14 || dayStep === 2) while (epochDay(d) % dayStep !== (dayStep === 14 ? 4 : 0)) d.setDate(d.getDate() - 1);
+    for (; d.getTime() <= tEnd; d.setDate(d.getDate() + dayStep)) {
+      if (d.getTime() >= t0) out.push({ t: d.getTime(), label: d.toLocaleDateString(lang, { day: "numeric", month: "short" }) });
+    }
+    return out;
+  }
+  const monthStep = [1, 2, 3, 6, 12].find((n) => fits(n * 30.44 * DAY_MS)) || 12;
+  d.setDate(1);
+  d.setMonth(d.getMonth() - (d.getMonth() % monthStep));
+  for (; d.getTime() <= tEnd; d.setMonth(d.getMonth() + monthStep)) {
+    if (d.getTime() < t0) continue;
+    const withYear = d.getMonth() === 0 || monthStep === 12;
+    out.push({ t: d.getTime(), label: d.toLocaleDateString(lang, withYear ? { month: "short", year: "numeric" } : { month: "short" }) });
+  }
+  return out;
+};
+
 const num = (s) => {
   const v = parseFloat(s);
   return Number.isFinite(v) ? v : null;
@@ -190,6 +242,9 @@ class RavGraphCard extends HTMLElement {
         throw new Error(`rav-graph-card: fill_to '${s.fill_to}' verwijst naar geen serie met dat id`);
       }
     }
+    if (config.bucket && !["day", "week", "month"].includes(config.bucket)) {
+      throw new Error("rav-graph-card: bucket moet day, week of month zijn");
+    }
     const win = parseWindow(config);
     this._config = {
       height: 400,
@@ -205,7 +260,8 @@ class RavGraphCard extends HTMLElement {
     this._winMs = win.ms;
     this._offsetMs = parseDuration(c.offset);
     this._alignDay = c.align === "day";
-    this._maxWinMs = c.max_window ? parseDuration(c.max_window) : MAX_BACK_MS;
+    this._maxBackMs = c.max_back ? parseDuration(c.max_back) : MAX_BACK_MS;
+    this._maxWinMs = c.max_window ? parseDuration(c.max_window) : Math.max(MAX_BACK_MS, win.ms);
     this._viewWin = null; // zoomed width; null = the configured window
     // Explicit smooth: true/false wins; by default it depends on the visible width (see the draw loop).
     this._smooth = c.smooth;
@@ -343,7 +399,7 @@ class RavGraphCard extends HTMLElement {
       return { now, liveEnd: le, baseWin: le - ls, win, tEnd: this._anchor ?? le };
     };
     const setEnd = (tEnd, v) => {
-      const t = Math.max(v.now - MAX_BACK_MS, tEnd);
+      const t = Math.max(v.now - this._maxBackMs, tEnd);
       this._anchor = t >= v.liveEnd ? null : t;
       this._dirty = true;
     };
@@ -501,6 +557,31 @@ class RavGraphCard extends HTMLElement {
       },
       { passive: false }
     );
+  }
+
+  _lang() {
+    return this._hass?.locale?.language || this._hass?.language || undefined;
+  }
+
+  // Tooltip heading: the time under the cursor, with the date for windows over a day,
+  // or the whole period when the values are per day, week or month (bucket).
+  _hoverLabel(t, win) {
+    const d = new Date(t);
+    const lang = this._lang();
+    const bucket = this._config.bucket;
+    if (bucket === "month") return d.toLocaleDateString(lang, { month: "long", year: "numeric" });
+    if (bucket === "week") {
+      d.setHours(0, 0, 0, 0);
+      d.setDate(d.getDate() - ((d.getDay() + 6) % 7));
+      const end = new Date(d);
+      end.setDate(end.getDate() + 6);
+      const o = { day: "numeric", month: "short" };
+      return `${d.toLocaleDateString(lang, o)} – ${end.toLocaleDateString(lang, { ...o, year: "numeric" })}`;
+    }
+    if (bucket === "day") return d.toLocaleDateString(lang, { weekday: "short", day: "numeric", month: "short", year: "numeric" });
+    const time = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", ...(win <= 3600000 ? { second: "2-digit" } : {}) });
+    if (win <= DAY_MS) return time;
+    return `${d.toLocaleDateString(lang, { weekday: "short", day: "numeric", month: "short" })} ${time}`;
   }
 
   _liveRange(now) {
@@ -1088,12 +1169,14 @@ class RavGraphCard extends HTMLElement {
       ctx.fillText(c.y_right_title, W - 2, 11);
     }
     const maxLabels = Math.max(2, Math.floor(pw / 60));
-    const xstepMin = X_STEPS_MIN.find((m) => win / 60000 / m <= maxLabels) || 1440;
-    const xstep = xstepMin * 60000;
-    const tzOff = new Date(t0).getTimezoneOffset() * 60000; // align ticks to local time
+    const lang = this._lang();
+    // Clock ticks up to steps of one day; wider steps become calendar ticks (days, Mondays, months).
+    const xstepMin = X_STEPS_MIN.find((m) => win / 60000 / m <= maxLabels);
+    const xTicks =
+      xstepMin && xstepMin <= 1440 ? clockTicks(t0, tEnd, xstepMin, lang) : calendarTicks(t0, tEnd, win, maxLabels, lang);
     ctx.textAlign = "center";
     ctx.textBaseline = "top";
-    for (let t = Math.ceil((t0 - tzOff) / xstep) * xstep + tzOff; t <= tEnd; t += xstep) {
+    for (const { t, label, sub } of xTicks) {
       const x = xOf(t);
       ctx.strokeStyle = th.grid;
       ctx.beginPath();
@@ -1101,12 +1184,8 @@ class RavGraphCard extends HTMLElement {
       ctx.lineTo(x, pad.t + ph);
       ctx.stroke();
       if (x > pad.l + 16 && x < pad.l + pw - 16) {
-        const d = new Date(t);
-        ctx.fillText(`${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`, x, pad.t + ph + 5);
-        if (d.getHours() === 0 && d.getMinutes() === 0 && pad.b > 20) {
-          const lang = this._hass?.locale?.language || this._hass?.language || undefined;
-          ctx.fillText(d.toLocaleDateString(lang, { weekday: "short", day: "numeric", month: "short" }), x, pad.t + ph + 18);
-        }
+        ctx.fillText(label, x, pad.t + ph + 5);
+        if (sub && pad.b > 20) ctx.fillText(sub, x, pad.t + ph + 18);
       }
     }
 
@@ -1307,10 +1386,9 @@ class RavGraphCard extends HTMLElement {
     ctx.moveTo(Math.round(hx) + 0.5, pad.t);
     ctx.lineTo(Math.round(hx) + 0.5, pad.t + ph);
     ctx.stroke();
-    const d = new Date(t);
     const rows = [
       {
-        text: d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", ...(win <= 3600000 ? { second: "2-digit" } : {}) }),
+        text: this._hoverLabel(t, win),
       },
     ];
     {

@@ -16,6 +16,7 @@ No chart library: plain canvas 2D, `requestAnimationFrame` and Home Assistant's 
 - Areas and lines, step / linear / smooth (monotone) curves, dashed lines, bands between two series (`fill_to`).
 - Left, right and extra hidden y-axes, reference lines, header values, legend.
 - Windows: rolling (`15m`, `24h`, `7d`), `today`, day-aligned (`align: day`) or reaching into the future (`offset`).
+- Long windows (`365d`) for values per day, week or month: calendar ticks, `bucket` tooltips and `max_back` to browse further back.
 - Reloads the gap after the card was hidden (other view, background tab); only redraws when needed for long windows.
 
 ## Installation
@@ -120,7 +121,12 @@ height: 400                   # total card height in px
 offset: 48h                   # shift the live window into the future: 72h + offset 48h = -24h … +48h
 align: day                    # start the window at today 00:00 (e.g. window: 48h = today + tomorrow)
 legend: true                  # legend row under the graph (series with a name; legend: false to skip one)
-max_window: 3h               # how far you can zoom out (pinch / ctrl+wheel). Default 30d
+max_window: 3h               # how far you can zoom out (pinch / ctrl+wheel). Default 30d (or the window, if longer)
+max_back: 400d               # how far you can browse back from now. Default 30d
+bucket: day                   # values are per day | week | month: the tooltip shows that period
+                              # instead of the time under the cursor (default: time, plus date
+                              # for windows over a day)
+# When ticks would be more than a day apart, they follow the calendar: days, Mondays or months.
 smooth: true                  # redraw every frame; default true for windows ≤ 1h
 transition: 1                 # s, ease from old to new value (curve: step). Default 1
 line_width: 0                 # default line width for all series (0 = fill only)
