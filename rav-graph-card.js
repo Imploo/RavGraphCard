@@ -1332,14 +1332,42 @@ class RavGraphCard extends HTMLElement {
     else path.moveTo(X[0], Y[0]);
     if (curve === "step") {
       // Hold each value, then ease to the next one over `transition` seconds.
+      const xStop = Math.max(xEnd, X[X.length - 1]);
       for (let k = 1; k < p.length; k++) {
         const nextT = k + 1 < p.length ? p[k + 1].t : Infinity;
+        const x0 = X[k];
         const x1 = xOf(p[k].t + Math.min(T, nextT - p[k].t));
-        const xm = (X[k] + x1) / 2;
-        path.lineTo(X[k], Y[k - 1]);
-        path.bezierCurveTo(xm, Y[k - 1], xm, Y[k], x1, Y[k]);
+        const xm = (x0 + x1) / 2;
+        const y0 = Y[k - 1];
+        const y1 = Y[k];
+        path.lineTo(x0, y0);
+        if (x1 > xStop) {
+          // The transition is still running where the run ends (now): draw it only up to there,
+          // as a live window's clip would, instead of into the future and back.
+          const xAt = (u) => x0 * (1 - u) ** 3 + 3 * xm * (1 - u) * u + x1 * u ** 3;
+          let lo = 0;
+          let hi = 1;
+          for (let n = 0; n < 30; n++) {
+            const mid = (lo + hi) / 2;
+            if (xAt(mid) < xStop) lo = mid;
+            else hi = mid;
+          }
+          const u = lo;
+          // First part of the cubic (x0,y0) (xm,y0) (xm,y1) (x1,y1), split at u (de Casteljau).
+          const yAt = y0 + (y1 - y0) * (3 * u * u - 2 * u * u * u);
+          path.bezierCurveTo(
+            x0 + (xm - x0) * u,
+            y0,
+            x0 + 2 * u * (xm - x0) + u * u * (x0 - xm),
+            y0 + (y1 - y0) * u * u,
+            xStop,
+            yAt
+          );
+          return path;
+        }
+        path.bezierCurveTo(xm, y0, xm, y1, x1, y1);
       }
-      path.lineTo(Math.max(xEnd, X[X.length - 1]), Y[Y.length - 1]);
+      path.lineTo(xStop, Y[Y.length - 1]);
       return path;
     }
     if (curve === "linear" || p.length < 3) {
